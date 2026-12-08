@@ -71,6 +71,7 @@ impl ReconnectSettings {
 
     /// Adds an http header to a container that is going to completely replace opening headers on reconnect.
     /// If there are no headers set in `ReconnectSettings`, client will use headers initially set via the builder.
+    /// To replace the opening headers with an empty set, use [`Self::clear_opening_headers`].
     pub fn opening_header<T: Into<HeaderValue>, K: Into<String>>(
         &mut self,
         key: K,
@@ -79,6 +80,23 @@ impl ReconnectSettings {
         self.headers
             .get_or_insert_with(HeaderMap::default)
             .insert(key.into(), val.into());
+        self
+    }
+
+    /// Replaces the opening headers of the next reconnect with an empty set,
+    /// so no header set via the builder or a previous reconnect is sent.
+    ///
+    /// This is needed when the headers that applied to the previous session
+    /// must not be reused, e.g. after a logout, a tenant switch or when a
+    /// routing header is revoked. Without this call, a `ReconnectSettings`
+    /// with no headers leaves the builder headers untouched and the client
+    /// keeps sending them.
+    ///
+    /// Headers added with [`Self::opening_header`] after this call are sent
+    /// again. The empty set stays in effect for later reconnects unless a
+    /// later `on_reconnect` callback provides new headers.
+    pub fn clear_opening_headers(&mut self) -> &mut Self {
+        self.headers = Some(HeaderMap::new());
         self
     }
 }
@@ -1443,6 +1461,85 @@ mod test {
         Ok(())
     }
 
+    /// A reconnect callback that clears the opening headers must drop the
+    /// headers set via the builder. Without `clear_opening_headers`,
+    /// `ReconnectSettings` cannot express "replace with an empty set", so the
+    /// stale headers would be sent again. The restart server echoes the
+    /// `MESSAGE_BACK` header as the first message of every connection.
+    #[tokio::test]
+    #[serial(reconnect)]
+    async fn reconnect_clear_opening_headers_drops_stale_headers() -> Result<()> {
+        // Give the previous `serial(reconnect)` test's server restart time
+        // to finish before connecting.
+        sleep(Duration::from_millis(2500)).await;
+
+        static MESSAGE_NUM: AtomicUsize = AtomicUsize::new(0);
+        let latest_message = Arc::new(Mutex::new(String::new()));
+        let handler_latest_message = latest_message.clone();
+
+        let socket = ClientBuilder::new(crate::test::socket_io_restart_server())
+            .reconnect(true)
+            .max_reconnect_attempts(100)
+            .reconnect_delay(100, 100)
+            .opening_header("MESSAGE_BACK", "stale")
+            .on_reconnect(|| {
+                async move {
+                    let mut settings = ReconnectSettings::new();
+                    settings.clear_opening_headers();
+                    settings
+                }
+                .boxed()
+            })
+            .on("message", move |payload, _socket| {
+                let latest_message = handler_latest_message.clone();
+                async move {
+                    MESSAGE_NUM.fetch_add(1, Ordering::Release);
+                    let msg = match payload {
+                        Payload::Text(msg, _) => msg
+                            .into_iter()
+                            .next()
+                            .expect("there should be one text payload"),
+                        _ => panic!(),
+                    };
+                    *latest_message.lock().await =
+                        serde_json::from_value(msg).expect("payload should be json string");
+                }
+                .boxed()
+            })
+            .connect()
+            .await?;
+
+        // The initial connection still sends the builder header.
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(load(&MESSAGE_NUM), 1, "should receive one message");
+        assert_eq!(
+            *latest_message.lock().await,
+            "stale",
+            "initial connect should send the builder header"
+        );
+
+        let r = socket.emit("restart_server", json!("")).await;
+        assert!(r.is_ok(), "should emit restart success");
+
+        // Waiting for the server to restart and the client to reconnect.
+        for _ in 0..10 {
+            sleep(Duration::from_millis(400)).await;
+            if load(&MESSAGE_NUM) == 2 {
+                break;
+            }
+        }
+
+        assert_eq!(load(&MESSAGE_NUM), 2, "should receive two messages");
+        assert_eq!(
+            *latest_message.lock().await,
+            "test",
+            "reconnect must not send the cleared header"
+        );
+
+        socket.disconnect().await?;
+        Ok(())
+    }
+
     #[tokio::test]
     #[serial(reconnect)]
     async fn repro_close_callback_blocked_by_pending_reconnect_auth() -> Result<()> {
@@ -2061,6 +2158,25 @@ mod test {
         ));
 
         Ok(())
+    }
+
+    /// Clearing must leave `Some(empty)` rather than `None`: `None` means
+    /// "keep the builder headers", which is exactly the state that cannot
+    /// drop stale headers on reconnect.
+    #[test]
+    fn clear_opening_headers_sets_empty_replacement() {
+        use tf_rust_engineio::header::HeaderMap;
+
+        let mut settings = ReconnectSettings::new();
+        settings.opening_header("x-route", "tenant-a");
+        assert_ne!(settings.headers, Some(HeaderMap::new()));
+
+        settings.clear_opening_headers();
+        assert_eq!(settings.headers, Some(HeaderMap::new()));
+
+        // Headers added after the clear belong to the replacement set again.
+        settings.opening_header("x-route", "tenant-b");
+        assert_ne!(settings.headers, Some(HeaderMap::new()));
     }
 
     fn load(num: &AtomicUsize) -> usize {
