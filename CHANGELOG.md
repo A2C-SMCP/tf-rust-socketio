@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ## Overview
 
+* [`0.9.4`](#094) - _2026.12.08_
 * [`0.9.3`](#093) - _2026.09.29_
 * [`0.9.2`](#092) - _2026.08.27_
 * [`0.9.1`](#091) - _2026.08.26_
@@ -38,6 +39,26 @@ The format is based on [Keep a Changelog], and this project adheres to
 * [`0.2.0`](#020) – _2021.03.13_
 * [`0.1.1`](#011) – _2021.01.10_
 * [`0.1.0`](#010) – _2021.01.05_
+
+## <a name="094">[0.9.4] - _Reconnect can clear opening headers_ </a>
+
+_2026.12.08_
+
+### Added
+- `ReconnectSettings::clear_opening_headers()` replaces the next reconnect's opening
+  headers with an empty set ([A2C-SMCP/rust-sdk#309](https://github.com/A2C-SMCP/rust-sdk/issues/309)).
+  Previously `headers: None` meant "keep the builder headers", so a reconnect callback
+  could never drop stale routing/tenant headers after logout or a tenant switch. Headers
+  added with `opening_header` after the clear are sent again; the empty set persists for
+  later reconnects until a callback provides new headers.
+
+### Fixed
+- Clippy 1.99's `double_must_use` lint on `#[async_trait]`-generated futures no longer
+  breaks the publish workflow's `-D warnings` gate.
+
+### Compatibility
+- Additive only: existing `on_reconnect` behavior is unchanged unless
+  `clear_opening_headers()` is called.
 
 ## <a name="093">[0.9.3] - _Explicit disconnect terminates automatic reconnect work_ </a>
 
